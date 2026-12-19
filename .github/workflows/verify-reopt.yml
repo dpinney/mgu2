@@ -1,0 +1,31 @@
+name: Verify REopt in MicrogridUP
+on:
+  push:
+    branches: [bench-reopt-cold-1-10]
+permissions:
+  contents: read
+jobs:
+  tests:
+    if: github.repository == 'dpinney/mgu2'
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [lehigh, mackelroy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-image
+        with:
+          omf-revision: b0c21486f9aafeae3fd4076efb7495799fa7dda3
+          group: ${{ matrix.group }}
+      - name: Check reuse after a revision change outside the solver
+        if: matrix.group == 'lehigh'
+        run: |
+          set -eo pipefail
+          sed '/^# Merge the complete/,$d; /^FROM base$/i RUN touch /usr/local/lib/python3.10/dist-packages/omf/changed-outside-reopt' Dockerfile > "$RUNNER_TEMP/solver.Dockerfile"
+          docker buildx build --progress plain -f "$RUNNER_TEMP/solver.Dockerfile" --build-arg OMF_REV=f6a99f4bb59564165c2ce0a248fd1361ba394805 --output type=cacheonly . 2>&1 | tee "$RUNNER_TEMP/solver.log"
+          step=$(awk '/from omf.solvers import reopt_jl/ {print $1;exit}' "$RUNNER_TEMP/solver.log")
+          test -n "$step" && grep -Fx "$step CACHED" "$RUNNER_TEMP/solver.log"
