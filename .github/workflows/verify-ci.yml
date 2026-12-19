@@ -13,5 +13,45 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Wait for the next push to replace this build
-        run: sleep 240
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            tests
+      - name: Verify the release script against an isolated runner registry
+        shell: bash
+        run: |
+          python -B -m unittest -v tests.test_deployment
+          skopeo --version
+          docker run -d --rm --name local-registry -p 127.0.0.1:5100:5000 registry:2
+          trap 'docker stop local-registry' EXIT
+          mkdir -p ~/.config/containers
+          printf '[[registry]]\nlocation="127.0.0.1:5100"\ninsecure=true\n' > ~/.config/containers/registries.conf
+          curl --retry 6 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:5100/v2/
+          mkdir -p "$RUNNER_TEMP/fixture"
+          cd "$RUNNER_TEMP/fixture"
+          echo test > content
+          printf 'FROM scratch\nCOPY content /content\n' > Dockerfile
+          img=127.0.0.1:5100/nreca-bts/microgridup
+          docker build --provenance=false -t "$img:sha-test" .
+          docker push "$img:sha-test"
+          export EXPECTED=$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$img:sha-test")
+          cd "$GITHUB_WORKSPACE"
+          python - <<'PY'
+          from pathlib import Path
+          import os
+          from unittest.mock import Mock
+          src = Path('.github/scripts/deploy.py').read_text().replace('ghcr.io/', '127.0.0.1:5100/')
+          env = {'__name__': 'fixture'}
+          exec(src, env)
+          current = os.environ['GITHUB_SHA']
+          env['api'] = Mock(return_value={'object': {'sha': current}})
+          env['tested_digest'] = Mock(return_value=os.environ['EXPECTED'])
+          env['promote_desktop']()
+          env['tested_digest'].assert_called_once_with(current)
+          PY
+          test "$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://$img:main")" = "$EXPECTED"
+          echo "Verified local :main matches $EXPECTED"
+      - name: Check workflow syntax and expressions
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 .github/workflows/{build-and-test,deploy,docker-image}.yml
